@@ -9,13 +9,16 @@ interface ImageFile {
   id: string;
   file: File;
   name: string;
-  preview: string;
+  thumbnail: string;
   width: number;
   height: number;
   status: "pending" | "converting" | "done" | "error";
   convertedBlob?: Blob;
   convertedUrl?: string;
 }
+
+const BATCH_SIZE = 3;
+const THUMB_MAX = 80;
 
 const FORMAT_OPTIONS: { value: OutputFormat; label: string; ext: string }[] = [
   { value: "jpeg", label: "JPG", ext: ".jpg" },
@@ -37,6 +40,21 @@ function getExtForFormat(format: OutputFormat): string {
   return FORMAT_OPTIONS.find((f) => f.value === format)!.ext;
 }
 
+function createThumbnail(img: HTMLImageElement): string {
+  const scale = Math.min(THUMB_MAX / img.naturalWidth, THUMB_MAX / img.naturalHeight, 1);
+  const w = Math.round(img.naturalWidth * scale);
+  const h = Math.round(img.naturalHeight * scale);
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  c.getContext("2d")!.drawImage(img, 0, 0, w, h);
+  return c.toDataURL("image/jpeg", 0.6);
+}
+
+function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export default function ImageConverter() {
   const [files, setFiles] = useState<ImageFile[]>([]);
   const [outputFormat, setOutputFormat] = useState<OutputFormat>("jpeg");
@@ -44,7 +62,10 @@ export default function ImageConverter() {
   const [isDragging, setIsDragging] = useState(false);
   const [isConverting, setIsConverting] = useState(false);
   const [conversionDone, setConversionDone] = useState(false);
+  const [progress, setProgress] = useState({ done: 0, total: 0 });
+  const [isZipping, setIsZipping] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef(false);
 
   const loadImage = useCallback(
     (file: File): Promise<ImageFile> =>
@@ -52,17 +73,22 @@ export default function ImageConverter() {
         const url = URL.createObjectURL(file);
         const img = new Image();
         img.onload = () => {
+          const thumb = createThumbnail(img);
+          URL.revokeObjectURL(url);
           resolve({
             id: crypto.randomUUID(),
             file,
             name: file.name,
-            preview: url,
+            thumbnail: thumb,
             width: img.naturalWidth,
             height: img.naturalHeight,
             status: "pending",
           });
         };
-        img.onerror = () => reject(new Error(`Failed to load ${file.name}`));
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error(`Failed to load ${file.name}`));
+        };
         img.src = url;
       }),
     []
@@ -89,26 +115,24 @@ export default function ImageConverter() {
   const removeFile = useCallback((id: string) => {
     setFiles((prev) => {
       const file = prev.find((f) => f.id === id);
-      if (file) {
-        URL.revokeObjectURL(file.preview);
-        if (file.convertedUrl) URL.revokeObjectURL(file.convertedUrl);
-      }
+      if (file?.convertedUrl) URL.revokeObjectURL(file.convertedUrl);
       return prev.filter((f) => f.id !== id);
     });
   }, []);
 
   const clearAll = useCallback(() => {
     files.forEach((f) => {
-      URL.revokeObjectURL(f.preview);
       if (f.convertedUrl) URL.revokeObjectURL(f.convertedUrl);
     });
     setFiles([]);
     setConversionDone(false);
+    setProgress({ done: 0, total: 0 });
   }, [files]);
 
   const convertSingle = useCallback(
     (imageFile: ImageFile, format: OutputFormat, q: number): Promise<Blob> =>
       new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(imageFile.file);
         const img = new Image();
         img.onload = () => {
           const canvas = document.createElement("canvas");
@@ -124,6 +148,9 @@ export default function ImageConverter() {
           ctx.drawImage(img, 0, 0);
           canvas.toBlob(
             (blob) => {
+              URL.revokeObjectURL(url);
+              canvas.width = 0;
+              canvas.height = 0;
               if (blob) resolve(blob);
               else reject(new Error("Conversion failed"));
             },
@@ -131,21 +158,26 @@ export default function ImageConverter() {
             q / 100
           );
         };
-        img.onerror = () => reject(new Error("Failed to load image"));
-        img.src = imageFile.preview;
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error("Failed to load image"));
+        };
+        img.src = url;
       }),
     []
   );
 
   const convertAll = useCallback(async () => {
     if (files.length === 0) return;
+    abortRef.current = false;
     setIsConverting(true);
     setConversionDone(false);
+    setProgress({ done: 0, total: files.length });
 
     setFiles((prev) =>
       prev.map((f) => ({
         ...f,
-        status: "converting" as const,
+        status: "pending" as const,
         convertedBlob: undefined,
         convertedUrl: f.convertedUrl
           ? (URL.revokeObjectURL(f.convertedUrl), undefined)
@@ -153,26 +185,67 @@ export default function ImageConverter() {
       }))
     );
 
-    const updated: ImageFile[] = [];
-    for (const file of files) {
-      try {
-        const blob = await convertSingle(file, outputFormat, quality);
-        const url = URL.createObjectURL(blob);
-        updated.push({
-          ...file,
-          status: "done",
-          convertedBlob: blob,
-          convertedUrl: url,
-        });
-      } catch {
-        updated.push({ ...file, status: "error" });
+    const results = new Map<string, { blob?: Blob; url?: string; error?: boolean }>();
+    let completed = 0;
+
+    for (let i = 0; i < files.length; i += BATCH_SIZE) {
+      if (abortRef.current) break;
+
+      const batch = files.slice(i, i + BATCH_SIZE);
+
+      setFiles((prev) =>
+        prev.map((f) =>
+          batch.some((b) => b.id === f.id) && !results.has(f.id)
+            ? { ...f, status: "converting" as const }
+            : f
+        )
+      );
+
+      const batchResults = await Promise.allSettled(
+        batch.map(async (file) => {
+          if (abortRef.current) throw new Error("Cancelled");
+          const blob = await convertSingle(file, outputFormat, quality);
+          return { id: file.id, blob };
+        })
+      );
+
+      for (let j = 0; j < batchResults.length; j++) {
+        const result = batchResults[j];
+        const file = batch[j];
+        if (result.status === "fulfilled") {
+          const url = URL.createObjectURL(result.value.blob);
+          results.set(file.id, { blob: result.value.blob, url });
+        } else {
+          results.set(file.id, { error: true });
+        }
+        completed++;
       }
+
+      setProgress({ done: completed, total: files.length });
+      setFiles((prev) =>
+        prev.map((f) => {
+          const r = results.get(f.id);
+          if (!r) return f;
+          if (r.error) return { ...f, status: "error" as const };
+          return {
+            ...f,
+            status: "done" as const,
+            convertedBlob: r.blob,
+            convertedUrl: r.url,
+          };
+        })
+      );
+
+      await yieldToMain();
     }
 
-    setFiles(updated);
     setIsConverting(false);
-    setConversionDone(true);
+    if (!abortRef.current) setConversionDone(true);
   }, [files, outputFormat, quality, convertSingle]);
+
+  const cancelConversion = useCallback(() => {
+    abortRef.current = true;
+  }, []);
 
   const downloadSingle = useCallback(
     (file: ImageFile) => {
@@ -196,18 +269,20 @@ export default function ImageConverter() {
       return;
     }
 
+    setIsZipping(true);
     const zip = new JSZip();
-    doneFiles.forEach((f) => {
+    for (const f of doneFiles) {
       const name = stripExtension(f.name) + getExtForFormat(outputFormat);
       zip.file(name, f.convertedBlob!);
-    });
+    }
     const blob = await zip.generateAsync({ type: "blob" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `3w-converted-images.zip`;
+    a.download = "3w-converted-images.zip";
     a.click();
     URL.revokeObjectURL(url);
+    setIsZipping(false);
   }, [files, outputFormat, downloadSingle]);
 
   const handleDrop = useCallback(
@@ -230,9 +305,10 @@ export default function ImageConverter() {
   }, []);
 
   const doneCount = files.filter((f) => f.status === "done").length;
-  const pendingFiles = files.filter(
-    (f) => f.status === "pending" || f.status === "converting"
-  );
+  const errorCount = files.filter((f) => f.status === "error").length;
+  const hasPending = files.some((f) => f.status === "pending");
+  const progressPct =
+    progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
 
   return (
     <div className="flex flex-col flex-1">
@@ -260,7 +336,7 @@ export default function ImageConverter() {
               3W Image Converter
             </h1>
           </div>
-          {files.length > 0 && (
+          {files.length > 0 && !isConverting && (
             <button
               onClick={clearAll}
               className="text-sm text-zinc-500 hover:text-red-500 transition-colors cursor-pointer"
@@ -277,11 +353,12 @@ export default function ImageConverter() {
           onDrop={handleDrop}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
-          onClick={() => inputRef.current?.click()}
+          onClick={() => !isConverting && inputRef.current?.click()}
           className={`
-            relative rounded-2xl border-2 border-dashed transition-all cursor-pointer
+            relative rounded-2xl border-2 border-dashed transition-all
             flex flex-col items-center justify-center gap-3 text-center
             ${files.length === 0 ? "py-20" : "py-10"}
+            ${isConverting ? "pointer-events-none opacity-50" : "cursor-pointer"}
             ${
               isDragging
                 ? "border-blue-500 bg-blue-50 dark:bg-blue-950/20"
@@ -295,7 +372,10 @@ export default function ImageConverter() {
             accept="image/*"
             multiple
             className="hidden"
-            onChange={(e) => e.target.files && addFiles(e.target.files)}
+            onChange={(e) => {
+              if (e.target.files) addFiles(e.target.files);
+              e.target.value = "";
+            }}
           />
           <div className="w-12 h-12 rounded-full bg-zinc-100 dark:bg-zinc-800 flex items-center justify-center">
             <svg
@@ -327,84 +407,135 @@ export default function ImageConverter() {
 
         {/* Controls */}
         {files.length > 0 && (
-          <div className="flex flex-wrap items-center gap-4 p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
-            <div className="flex items-center gap-2">
-              <label className="text-sm font-medium text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
-                Convert to
-              </label>
-              <div className="flex rounded-lg overflow-hidden border border-zinc-300 dark:border-zinc-700">
-                {FORMAT_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    onClick={() => {
-                      setOutputFormat(opt.value);
+          <div className="flex flex-col gap-3 p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <label className="text-sm font-medium text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                  Convert to
+                </label>
+                <div className="flex rounded-lg overflow-hidden border border-zinc-300 dark:border-zinc-700">
+                  {FORMAT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      disabled={isConverting}
+                      onClick={() => {
+                        setOutputFormat(opt.value);
+                        setConversionDone(false);
+                      }}
+                      className={`px-4 py-1.5 text-sm font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                        outputFormat === opt.value
+                          ? "bg-blue-600 text-white"
+                          : "bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-700"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {outputFormat !== "png" && (
+                <div className="flex items-center gap-2">
+                  <label className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
+                    Quality
+                  </label>
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    value={quality}
+                    disabled={isConverting}
+                    onChange={(e) => {
+                      setQuality(Number(e.target.value));
                       setConversionDone(false);
                     }}
-                    className={`px-4 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
-                      outputFormat === opt.value
-                        ? "bg-blue-600 text-white"
-                        : "bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-700"
-                    }`}
+                    className="w-28 accent-blue-600"
+                  />
+                  <span className="text-sm tabular-nums text-zinc-500 w-8 text-right">
+                    {quality}%
+                  </span>
+                </div>
+              )}
+
+              <div className="ml-auto flex items-center gap-3">
+                <span className="text-sm text-zinc-500">
+                  {files.length} image{files.length !== 1 && "s"}
+                </span>
+
+                {isConverting ? (
+                  <button
+                    onClick={cancelConversion}
+                    className="px-5 py-2 rounded-lg text-sm font-semibold bg-red-600 text-white hover:bg-red-700 active:scale-[0.98] shadow-sm transition-all cursor-pointer"
                   >
-                    {opt.label}
+                    Cancel
                   </button>
-                ))}
+                ) : (
+                  <button
+                    onClick={convertAll}
+                    disabled={!hasPending && !conversionDone}
+                    className={`
+                      px-5 py-2 rounded-lg text-sm font-semibold transition-all cursor-pointer
+                      ${
+                        !hasPending && !conversionDone
+                          ? "bg-zinc-200 dark:bg-zinc-700 text-zinc-400 cursor-not-allowed"
+                          : "bg-blue-600 text-white hover:bg-blue-700 active:scale-[0.98] shadow-sm"
+                      }
+                    `}
+                  >
+                    {conversionDone ? "Re-convert" : "Convert All"}
+                  </button>
+                )}
+
+                {conversionDone && doneCount > 0 && (
+                  <button
+                    onClick={downloadAll}
+                    disabled={isZipping}
+                    className="px-5 py-2 rounded-lg text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 active:scale-[0.98] shadow-sm transition-all cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+                  >
+                    {isZipping
+                      ? "Zipping..."
+                      : doneCount > 1
+                        ? `Download All (${doneCount})`
+                        : "Download"}
+                  </button>
+                )}
               </div>
             </div>
 
-            {outputFormat !== "png" && (
-              <div className="flex items-center gap-2">
-                <label className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
-                  Quality
-                </label>
-                <input
-                  type="range"
-                  min={10}
-                  max={100}
-                  value={quality}
-                  onChange={(e) => {
-                    setQuality(Number(e.target.value));
-                    setConversionDone(false);
-                  }}
-                  className="w-28 accent-blue-600"
-                />
-                <span className="text-sm tabular-nums text-zinc-500 w-8 text-right">
-                  {quality}%
+            {/* Progress bar */}
+            {isConverting && (
+              <div className="flex items-center gap-3">
+                <div className="flex-1 h-2 rounded-full bg-zinc-200 dark:bg-zinc-700 overflow-hidden">
+                  <div
+                    className="h-full bg-blue-600 rounded-full transition-all duration-300 ease-out"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <span className="text-xs tabular-nums text-zinc-500 whitespace-nowrap">
+                  {progress.done} / {progress.total}
                 </span>
               </div>
             )}
 
-            <div className="ml-auto flex items-center gap-3">
-              <span className="text-sm text-zinc-500">
-                {files.length} image{files.length !== 1 && "s"}
-              </span>
-              <button
-                onClick={convertAll}
-                disabled={
-                  isConverting ||
-                  files.length === 0 ||
-                  pendingFiles.length === 0
-                }
-                className={`
-                  px-5 py-2 rounded-lg text-sm font-semibold transition-all cursor-pointer
-                  ${
-                    isConverting || pendingFiles.length === 0
-                      ? "bg-zinc-200 dark:bg-zinc-700 text-zinc-400 cursor-not-allowed"
-                      : "bg-blue-600 text-white hover:bg-blue-700 active:scale-[0.98] shadow-sm"
-                  }
-                `}
-              >
-                {isConverting ? "Converting..." : "Convert All"}
-              </button>
-              {conversionDone && doneCount > 0 && (
-                <button
-                  onClick={downloadAll}
-                  className="px-5 py-2 rounded-lg text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 active:scale-[0.98] shadow-sm transition-all cursor-pointer"
-                >
-                  Download{doneCount > 1 ? ` All (${doneCount})` : ""}
-                </button>
-              )}
-            </div>
+            {/* Summary after conversion */}
+            {conversionDone && (doneCount > 0 || errorCount > 0) && (
+              <p className="text-xs text-zinc-500">
+                {doneCount > 0 && (
+                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                    {doneCount} converted
+                  </span>
+                )}
+                {errorCount > 0 && (
+                  <>
+                    {doneCount > 0 && " · "}
+                    <span className="text-red-500 font-medium">
+                      {errorCount} failed
+                    </span>
+                  </>
+                )}
+                {" · "}processed in batches of {BATCH_SIZE}
+              </p>
+            )}
           </div>
         )}
 
@@ -416,16 +547,14 @@ export default function ImageConverter() {
                 key={file.id}
                 className="flex items-center gap-4 p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 group"
               >
-                {/* Thumbnail */}
-                <div className="w-14 h-14 rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800 flex-shrink-0 relative">
+                <div className="w-14 h-14 rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800 flex-shrink-0">
                   <img
-                    src={file.preview}
+                    src={file.thumbnail}
                     alt={file.name}
                     className="w-full h-full object-cover"
                   />
                 </div>
 
-                {/* Info */}
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200 truncate">
                     {file.name}
@@ -442,7 +571,6 @@ export default function ImageConverter() {
                   </p>
                 </div>
 
-                {/* Status */}
                 <div className="flex items-center gap-2">
                   {file.status === "converting" && (
                     <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
@@ -472,15 +600,15 @@ export default function ImageConverter() {
                   )}
                   {file.status === "error" && (
                     <span className="text-xs text-red-500 font-medium">
-                      Error
+                      Failed
                     </span>
                   )}
                 </div>
 
-                {/* Remove */}
                 <button
                   onClick={() => removeFile(file.id)}
-                  className="opacity-0 group-hover:opacity-100 transition-opacity text-zinc-400 hover:text-red-500 cursor-pointer"
+                  disabled={isConverting}
+                  className="opacity-0 group-hover:opacity-100 transition-opacity text-zinc-400 hover:text-red-500 cursor-pointer disabled:cursor-not-allowed"
                 >
                   <svg
                     width="16"
@@ -501,7 +629,7 @@ export default function ImageConverter() {
           </div>
         )}
 
-        {/* Empty state hint */}
+        {/* Empty state */}
         {files.length === 0 && (
           <p className="text-center text-sm text-zinc-400 dark:text-zinc-500">
             Everything runs locally in your browser — your images never leave
@@ -510,7 +638,6 @@ export default function ImageConverter() {
         )}
       </main>
 
-      {/* Footer */}
       <footer className="border-t border-zinc-200 dark:border-zinc-800 py-4">
         <p className="text-center text-xs text-zinc-400">
           3W Image Converter &middot; 100% client-side &middot; No uploads
